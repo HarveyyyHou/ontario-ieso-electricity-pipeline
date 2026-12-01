@@ -908,7 +908,7 @@
 							},
 							"activities": [
 								{
-									"name": "publish_chunk",
+									"name": "publish_group",
 									"type": "AzureFunctionActivity",
 									"dependsOn": [],
 									"policy": {
@@ -922,7 +922,7 @@
 									"typeProperties": {
 										"functionName": "collect_ieso",
 										"body": {
-											"value": "@concat('{\"source\":\"m7_control\",\"action\":\"publish\"', ',\"batch_id\":', substring(string(array(pipeline().parameters.batch_id)), 1, sub(length(string(array(pipeline().parameters.batch_id))), 2)), ',\"task_key\":', substring(string(array(pipeline().parameters.task_key)), 1, sub(length(string(array(pipeline().parameters.task_key))), 2)), '}')",
+											"value": "@concat('{\"source\":\"m7_control\",\"action\":\"publish_group\"', ',\"batch_id\":', substring(string(array(pipeline().parameters.batch_id)), 1, sub(length(string(array(pipeline().parameters.batch_id))), 2)), ',\"task_key\":', substring(string(array(pipeline().parameters.task_key)), 1, sub(length(string(array(pipeline().parameters.task_key))), 2)), '}')",
 											"type": "Expression"
 										},
 										"headers": {
@@ -944,7 +944,7 @@
 									"type": "IfCondition",
 									"dependsOn": [
 										{
-											"activity": "publish_chunk",
+											"activity": "publish_group",
 											"dependencyConditions": [
 												"Completed"
 											]
@@ -953,7 +953,7 @@
 									"userProperties": [],
 									"typeProperties": {
 										"expression": {
-											"value": "@equals(activity('publish_chunk').Status, 'Succeeded')",
+											"value": "@equals(activity('publish_group').Status, 'Succeeded')",
 											"type": "Expression"
 										},
 										"ifFalseActivities": [
@@ -985,7 +985,7 @@
 												"typeProperties": {
 													"variableName": "complete",
 													"value": {
-														"value": "@equals(activity('publish_chunk').output.complete, true)",
+														"value": "@equals(activity('publish_group').output.complete, true)",
 														"type": "Expression"
 													}
 												}
@@ -1037,7 +1037,7 @@
 									"dependsOn": [],
 									"userProperties": [],
 									"typeProperties": {
-										"message": "Publication failed. Inspect publish_chunk output.",
+										"message": "Publication failed. Inspect publish_group output.",
 										"errorCode": "IESO_M7_FAILED"
 									}
 								}
