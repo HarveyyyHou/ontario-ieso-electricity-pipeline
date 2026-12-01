@@ -198,11 +198,11 @@ class KafkaBatchSender:
             raise
 
 
-def publish(body, archive, state, sender_factory, namespace, topic, adf_run_id=""):
+def publish(body, archive, state, sender_factory, namespace, topic, adf_run_id="", *, shared_deadline=None):
     source, report_id, size = request_options(body)
     validate_destination(namespace, topic)
     run_id, now, started = str(uuid.uuid4()), common.utc_now(), time.monotonic()
-    deadline = started + 110
+    deadline = min(started + 110, shared_deadline) if shared_deadline is not None else started + 110
     archive.deadline = state.deadline = deadline
     result = {"source": source, "report_id": report_id, "run_id": run_id, "adf_run_id": adf_run_id,
               "namespace": namespace, "event_hub": topic, "schema_version": events.SCHEMA,
@@ -289,3 +289,39 @@ def publish(body, archive, state, sender_factory, namespace, topic, adf_run_id="
                 status_code = 500
         logging.info("ieso_publication %s", json.dumps(result))
     return result, status_code
+
+
+def publish_many(body, archive, state, sender_factory, namespace, topic, adf_run_id="", *, shared_deadline=None):
+    """Group existing transactions under one 110-second invocation budget.
+
+    Each chunk retains the existing lease, acknowledgement, conditional cursor
+    write and attempt audit. A later failure never rolls back earlier saved
+    chunks. HTTP callers cannot supply or extend these bounds.
+    """
+    request_options(body)
+    started = time.monotonic()
+    deadline = min(started + 110, shared_deadline) if shared_deadline is not None else started + 110
+    attempts, acknowledged = 0, 0
+    result, code = {"complete": False, "status": "in_progress"}, 200
+    prior_cursor = None
+    for _ in range(16):
+        # Leave room for Kafka's <=75-second flush, storage, and audit cleanup.
+        # Transport timeouts also apply; this is a work budget, not a hard kill.
+        if deadline - time.monotonic() < 95:
+            result["budget_exhausted"] = True
+            break
+        result, code = publish(body, archive, state, sender_factory, namespace, topic,
+                               adf_run_id, shared_deadline=deadline)
+        attempts += 1
+        acknowledged += result.get("acknowledged_count", 0)
+        if code != 200 or result.get("complete") or result.get("status") != "in_progress":
+            break
+        cursor = result.get("published_count")
+        if cursor is None or cursor <= result.get("batch_start", -1) or (prior_cursor is not None and cursor <= prior_cursor):
+            result.update(status="failed", complete=False, error="Publication made no progress; inspect run_id")
+            code = 502
+            break
+        prior_cursor = cursor
+    result.update(chunks_attempted=attempts, invocation_acknowledged_count=acknowledged,
+                  invocation_duration_ms=round((time.monotonic() - started) * 1000))
+    return result, code

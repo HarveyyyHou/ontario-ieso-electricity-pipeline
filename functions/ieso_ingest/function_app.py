@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import time
 from contextlib import ExitStack
 
 import azure.functions as func
@@ -22,6 +23,7 @@ logging.getLogger("azure").setLevel(logging.WARNING)
 @app.function_name(name="collect_ieso")
 @app.route(route="collect_ieso", methods=["POST"])
 def collect_ieso(req: func.HttpRequest) -> func.HttpResponse:
+    request_deadline = time.monotonic() + 110
     try:
         body = req.get_json()
         source = body.get("source") if isinstance(body, dict) else None
@@ -45,22 +47,26 @@ def collect_ieso(req: func.HttpRequest) -> func.HttpResponse:
         adf_run_id = req.headers.get("x-adf-run-id", "")
         if adf_run_id and not re.fullmatch(r"[A-Za-z0-9-]{1,80}", adf_run_id):
             raise ValueError("Invalid x-adf-run-id")
+        publishing = source == "m7_control" and body["action"] == "publish_group"
+        retries = 0 if publishing else 1
         with ExitStack() as stack:
-            credential = stack.enter_context(ManagedIdentityCredential())
+            credential = stack.enter_context(ManagedIdentityCredential(
+                retry_total=0, connection_timeout=5, read_timeout=10) if publishing else ManagedIdentityCredential())
             blobs = stack.enter_context(BlobServiceClient(
                 account_url=f"https://{account}.blob.core.windows.net", credential=credential,
-                retry_total=1, initial_backoff=1, increment_base=1, random_jitter_range=0,
+                retry_total=retries, initial_backoff=1, increment_base=1, random_jitter_range=0,
                 connection_timeout=5, read_timeout=10))
             table = stack.enter_context(TableClient(
                 endpoint=f"https://{account}.table.core.windows.net", table_name=table_name,
-                credential=credential, retry_total=1, retry_backoff_factor=1,
+                credential=credential, retry_total=retries, retry_backoff_factor=1,
                 connection_timeout=5, read_timeout=10))
             collect_source = {"rt_totals": totals.collect, "da_lmp": hourly.collect,
                               "generator": hourly.collect}.get(source, collect)
             if source == "m7_control":
                 try:
                     result, code = batches.dispatch(body, blobs.get_container_client(container),
-                                                    table, credential, adf_run_id)
+                                                    table, credential, adf_run_id,
+                                                    publish_deadline=request_deadline if publishing else None)
                 except ValueError as exc:
                     result, code = {"status": "failed", "stage": body["action"], "error": str(exc)}, 400
             else:

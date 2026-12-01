@@ -282,7 +282,7 @@ class KafkaAdapterTests(unittest.TestCase):
             def poll(self, _): pass
             def flush(self, _): return 0
             def purge(self, **kwargs): pass
-        with patch("confluent_kafka.Producer", Producer):
+        with patch.dict(sys.modules, {"confluent_kafka": SimpleNamespace(Producer=Producer)}):
             sender = p.KafkaBatchSender(credential, NAMESPACE, "ieso-rt-lmp", "run")
             self.assertTrue(sender.producer.config["enable.idempotence"])
             self.assertEqual(sender.producer.config["acks"], "all")
@@ -369,7 +369,7 @@ class RouteAndToolTests(unittest.TestCase):
             def poll(self, _): return messages.pop(0) if messages else None
             def close(self): pass
         args = SimpleNamespace(expected_count=2, source="rt_lmp", report_id="a" * 64, namespace=NAMESPACE, timeout=100)
-        with patch("azure.identity.AzureCliCredential"), patch("confluent_kafka.Consumer", Consumer), \
+        with patch("azure.identity.AzureCliCredential"), patch.dict(sys.modules, {"confluent_kafka": SimpleNamespace(Consumer=Consumer, KafkaException=type("KafkaException", (Exception,), {}))}), \
              patch.object(cli.time, "monotonic", side_effect=range(1000)), redirect_stdout(io.StringIO()):
             result = cli.consume_report(args)
         self.assertTrue(result["check_passed"])
