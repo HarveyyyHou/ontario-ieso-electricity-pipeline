@@ -95,7 +95,7 @@ def json_clean(record):
 def validate(body):
     if not isinstance(body, dict) or body.get("source") != "m7_control":
         raise ValueError("Expected source=m7_control.")
-    if body.get("action") not in {"start", "collect", "publish", "seal", "complete", "failed", "status"}:
+    if body.get("action") not in {"start", "collect", "publish", "publish_group", "seal", "complete", "failed", "status"}:
         raise ValueError("Unknown M7 action.")
 
 
@@ -201,7 +201,7 @@ def collect_report(table, archive, plan, task, adf_run_id):
     return {"status": result["status"], "rows": saved["Rows"]}, 200
 
 
-def publish_report(table, archive, plan, task, credential, adf_run_id):
+def publish_report(table, archive, plan, task, credential, adf_run_id, *, grouped=False, shared_deadline=None):
     saved = get(table, plan["batch_id"], task["key"])
     if not saved:
         raise ValueError("Collect the report before publishing it.")
@@ -215,9 +215,11 @@ def publish_report(table, archive, plan, task, credential, adf_run_id):
     topic = os.environ.get("IESO_EVENTHUB_" + source.upper(), publisher.DEFAULT_TOPICS[source])
     publisher.validate_destination(namespace, topic)
     sender = lambda run_id: publisher.KafkaBatchSender(credential, namespace, topic, run_id)
-    result, code = publisher.publish(
+    publish_call = publisher.publish_many if grouped else publisher.publish
+    limits = {"shared_deadline": shared_deadline} if grouped else {}
+    result, code = publish_call(
         {"source": source, "report_id": record["RowKey"], "batch_size": 1000},
-        archive, publisher.PublicationRecords(table), sender, namespace, topic, adf_run_id
+        archive, publisher.PublicationRecords(table), sender, namespace, topic, adf_run_id, **limits
     )
     if code == 200 and result.get("complete"):
         table.update_entity({"PartitionKey": plan["batch_id"], "RowKey": task["key"], "Published": True},
@@ -269,7 +271,7 @@ def complete(table, entity, plan, body):
             "cursor_advanced": plan["advance_cursor"]}
 
 
-def dispatch(body, container, table, credential, adf_run_id):
+def dispatch(body, container, table, credential, adf_run_id, *, publish_deadline=None):
     validate(body)
     if not adf_run_id:
         raise ValueError("An ADF run ID is required.")
@@ -284,8 +286,9 @@ def dispatch(body, container, table, credential, adf_run_id):
     archive = collector.BlobArchive(container)
     if action == "collect":
         return collect_report(table, archive, plan, task_for(plan, body.get("task_key")), adf_run_id)
-    if action == "publish":
-        return publish_report(table, archive, plan, task_for(plan, body.get("task_key")), credential, adf_run_id)
+    if action in {"publish", "publish_group"}:
+        return publish_report(table, archive, plan, task_for(plan, body.get("task_key")), credential,
+                              adf_run_id, grouped=action == "publish_group", shared_deadline=publish_deadline)
     if action == "seal":
         return seal(table, archive, entity, plan), 200
     if action == "failed":
