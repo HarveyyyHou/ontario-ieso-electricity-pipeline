@@ -1,452 +1,177 @@
-# Ontario Electricity Market Intelligence Platform
+# Ontario Electricity Data Pipeline
 
-## Project Overview
+Ontario publishes electricity prices, demand estimates, and generator reports in separate files throughout the day. This project brings those reports together in a Power BI dashboard so readers can explore price changes, compare day-ahead and real-time prices, and examine demand alongside reported generation.
 
-This project aims to develop a data engineering pipeline that collects, processes, and analyzes regularly updated electricity market data published by the Independent Electricity System Operator (IESO) in Ontario, Canada. The platform is designed to integrate Azure Data Factory, Azure Functions, Kafka compatible Azure Event Hubs, Azure Databricks, PySpark, Spark SQL, Delta Lake, and Power BI into an automated data workflow.
+The pipeline runs on Azure. Python collects and validates the reports; Databricks prepares the analytical tables; Power BI presents the results. It is a portfolio project with working collection, recovery, and reporting code. Collection is run in bounded batches to control spending, and the recurring schedule is kept stopped.
 
-The project focuses on data engineering. Its main goal is to make public electricity market information reliable, traceable, and accessible for data analysis for general users and stakeholders.
+## What the dashboard answers
 
-### Project Status
+- How did electricity prices change over the selected day?
+- How do this week's observed prices and demand compare with the same periods last week?
+- How far did real-time prices differ from the prices established the day before?
+- How does reported generation vary by fuel and facility?
+- Which dates and periods have usable data, and where are there gaps?
 
-- Milestone 1 completed and verified: manual ADF `pl_ieso_datacollect` calls `collect_ieso`, archives an IESO report in private ADLS raw storage, and identifies an identical rerun as `already_archived`.
-- Milestone 2 completed and verified for real-time LMP: full-file validation, ingestion records in Azure Table Storage (`iesodev001` / `iesoingestion`), quarantine, replay, duplicate handling, and bounded historical reconciliation.
-- Application Insights logging and failure investigation verified. The Function uses `IESO_TABLE`. The earlier configuration error was corrected, and the deliberate missing-report test produced the expected failed ingestion record, correlated with the Function logs.
-- Real Time Totals CSV/XML collection and prepared CSV output verified: Ontario Demand is matched by delivery date, hour, and interval, with original-file preservation, ingestion records, replay, historical reconciliation, and ADF acceptance checks.
-- Milestone 3 producer publication and repeat protection were verified for both feeds.
-- Milestone 4 adds bounded Serverless Kafka ingestion, typed Delta Silver processing, archive replay, and an optional ADF job activity. Day-ahead LMP and generator output/capability are covered in Milestone 6.
-- Milestone 5 verified the real-time Gold refresh on delivery date 2026-11-12. The manual job reconciled 5,320 real-time price observations and 5 Ontario Demand observations to 288 five-minute slots.
-- Milestone 6 adds a manual dated-file batch for day-ahead LMP and generator output/capability. ADF collects both files before triggering the hourly Databricks job.
-- Milestone 6 verified 25,632 day-ahead price rows and 4,512 generator rows for 2026-11-12, including 24 generation hours and successful fuel-output reconciliation.
-- Milestone 7 adds resumable report inventories, bounded ADF orchestration, one Serverless processing job per batch, and a stopped two-day schedule proposal.
+Wholesale prices are expressed in Canadian dollars per megawatt-hour (CAD/MWh); demand and generation measurements use megawatts (MW). These are wholesale market reports, not household electricity bills. Relationships between demand, generation, and price are descriptive; this project does not establish their causes.
 
-## 1. Business Problem and Objectives
+## Power BI report
 
-Ontario's wholesale electricity market produces pricing, demand, and generation reports at different frequencies and in different formats. This project will consolidate these reports into an analytics ready platform for market analysts, energy purchasers, generators, and other stakeholders.
+The [Power BI project](powerbi/milestone8/IESO/IESO.pbip) contains six pages:
 
-### Business Questions
+| Page | Purpose |
+| --- | --- |
+| Market Overview | Prices and Ontario demand for a selected delivery date |
+| This Week | Daily and hourly patterns, peaks, reported fuel output, and available data |
+| This Week vs Last Week | Comparisons using matching weekdays and available periods |
+| Real Time vs Day Ahead | Hourly price differences at the same pricing location |
+| Demand and Generation | Demand, reported generation, and facility-level measurements |
+| Pipeline Health | Data coverage and recorded processing results |
 
-- What are the latest real time electricity prices at different Ontario pricing locations?
-- How do wholesale electricity prices change throughout the day?
-- Which locations experience higher price volatility or congestion related price differences?
-- How do day-ahead hourly prices compare with real-time prices for the same location and delivery hour?
-- How does Ontario electricity demand vary by time of day and across days?
-- How do demand and generation conditions relate to observed market-price changes?
-- How complete and up to date are the underlying reports and analytical tables?
+The report uses **Import mode**: Power BI works with a copy of the exported data, so ordinary report viewing does not require a running Databricks SQL warehouse. Getting a new export or refreshing a direct Databricks import can require compute. There is no public, continuously updated dashboard service associated with this repository.
 
-### Engineering Objectives
+The reporting tools currently limit an export to 14 consecutive delivery dates. The portfolio collection goal is at least 15 consecutive complete dates; a two-week reporting window is selected from those dates. Fifteen arbitrary consecutive dates do not necessarily contain two complete Monday–Sunday calendar weeks, so the selected window and any partial weeks must be shown explicitly.
 
-- Automate retrieval of IESO public CSV and XML reports.
-- Handle source corrections, missing reports, duplicate records, and pipeline interruptions.
-- Implement Kafka event messaging through Azure Event Hubs.
-- Build an Azure Databricks lakehouse using Bronze, Silver, and Gold Delta tables.
-- Apply PySpark and SQL to create validated, relational analytical datasets.
-- Use Azure Data Factory for cross service orchestration and Databricks Jobs for Spark execution.
-- Provide Power BI dashboard for visualization as output.
-- Keep Python, SQL, orchestration definitions, tests, and cloud configurations under GitHub version control.
+## Data sources
 
-## 2. Project Architecture
+All source data comes from the [Independent Electricity System Operator (IESO)](https://www.ieso.ca/en/Power-Data/Data-Directory), which operates Ontario's electricity market. The selected reports are available from its [public report server](https://reports-public.ieso.ca/public/).
 
-```text
-IESO Public Reports (CSV / XML)
-               |
-               v
-Azure Data Factory (schedule and orchestration)
-               |
-               v
-Azure Functions (Python HTTP collector)
-               |
-        +------+------+
-        |             |
-        v             v
-ADLS Gen2 Archive    Azure Event Hubs (Kafka endpoint)
-Original reports              |
-                               v
-                  Azure Databricks Job
-                  Spark Structured Streaming
-                               |
-                               v
-                         Bronze Delta
-                               |
-                               v
-                         Silver Delta
-                               |
-                               v
-                         Gold Delta / SQL
-                               |
-                               v
-                     Databricks SQL Warehouse
-                               |
-                               v
-                        Power BI Dashboard
+| Source | Granularity | Use in this project |
+| --- | --- | --- |
+| [Real-Time Energy LMP](https://reports-public.ieso.ca/public/RealtimeEnergyLMP/) | Five-minute prices at each reported pricing location | Daily price patterns, volatility, and hourly real-time averages |
+| [Real-Time Totals](https://reports-public.ieso.ca/public/RealtimeTotals/) | Five-minute system quantities | Ontario Demand and related system measurements |
+| [Day-Ahead Hourly Energy LMP](https://reports-public.ieso.ca/public/DAHourlyEnergyLMP/) | Hourly prices by location | Comparison with real-time prices for the same delivery hour |
+| [Generator Output and Capability](https://reports-public.ieso.ca/public/GenOutputCapability/) | Hourly facility reports | Reported generation by facility and fuel |
 
-ADF also invokes the Databricks Job on its processing schedule.
-GitHub stores code, infrastructure definitions, and deployment configuration.
+**LMP**, or locational marginal price, is the wholesale price at a particular market location. Prices can differ between locations because of transmission losses and congestion. Ontario Demand in the selected Real-Time Totals report is the operational forecast used by the real-time calculation engine for the upcoming interval; it is not substituted with the CSV's Total Load field.
+
+Real-Time Totals uses both CSV and XML. The XML supplies Ontario Demand, which is joined to the matching CSV by delivery date, hour, and interval. Generator XML is also converted to a prepared CSV. The original files are retained, while downstream processing uses the prepared data.
+
+The generator report covers the facilities included by IESO, including its stated capacity threshold; it is not a census of all electricity production in Ontario. Missing measurements remain missing. For wind and solar, forecast and available-capacity fields have different meanings from the capability fields used for other fuel types.
+
+Delivery dates and hours use the source's fixed **EST (UTC−05:00)** convention. Hour 24 is the last hour of its delivery date. Collection timestamps are stored separately from the market periods they describe.
+
+## How the pipeline works
+
+```mermaid
+flowchart TD
+    IESO["IESO public reports"] --> Function["Python collection and validation"]
+    ADF["Azure Data Factory"] --> Function
+    Function --> Raw["ADLS: original and prepared files"]
+    Function --> Kafka["Event Hubs: real-time observations"]
+    Kafka --> RT["Databricks: real-time processing"]
+    Raw --> Recovery["Archive recovery and hourly-file processing"]
+    ADF --> Job["One Databricks job per batch"]
+    Job --> RT
+    Job --> Recovery
+    RT --> Delta["Bronze, Silver and Gold Delta tables"]
+    Recovery --> Delta
+    Delta --> Export["Bounded SQL query or CSV export"]
+    Export --> BI["Power BI Import model"]
 ```
 
-### Cloud Services and Their Responsibilities
+The real-time feeds travel through Event Hubs' Kafka-compatible interface. Day-ahead and generator reports are processed from archived files. Real-time archives also provide a recovery path when messages are unavailable or a processing run was interrupted.
 
-- Azure Data Factory (ADF)
-  - Own scheduled triggers and cross service pipeline dependencies.
-  - Invoke the Python Azure Function and Databricks Jobs.
-  - Record pipeline success, failure, and retries.
-  - 
-- Azure Functions
-  - Execute Python code to retrieve IESO reports through HTTPS.
-  - Check whether source files are new or revised.
-  - Archive the original source reports and publish accepted records to Event Hubs.
+| Component | Responsibility |
+| --- | --- |
+| Azure Data Factory | Plan the batch, call collection/publication, enforce dependencies, and invoke the processing job |
+| Azure Functions / Python | Download reports, check their contents, retain source versions, and publish accepted real-time observations |
+| ADLS Gen2 | Store original reports, prepared files, analytical data, and recovery information |
+| Event Hubs | Buffer real-time observations through a managed Kafka-compatible endpoint |
+| Databricks / PySpark / SQL | Reconcile inputs, remove repeated deliveries, apply corrections, and build reporting tables |
+| Delta Lake / Unity Catalog | Store versioned analytical tables and control access to them |
+| Power BI Desktop | Explore the exported reporting data through six report pages |
 
-- Azure Data Lake Storage Gen2
-  - Preserve raw, versioned IESO reports for recovery and audit purposes.
-  - Hold Delta Lake analytical data where configured through Databricks and Unity Catalog.
- 
-- Azure Event Hubs
-  - Provide a managed Kafka compatible endpoint for event producers and consumers.
-  - Buffer new and revised market observations until Databricks processes them.
-  - Replace the need for a separate cloud-hosted Apache Kafka cluster in the initial deployment.
-  
-- Azure Databricks
-  - Ingest Kafka messages using Spark Structured Streaming.
-  - Process data incrementally using PySpark and Spark SQL.
-  - Organize analytical data into Bronze, Silver, and Gold Delta tables during ETL.
-  - Execute Spark tasks through Databricks Jobs invoked by ADF.
-  
-- Databricks SQL and Power BI
-  - Query curated Gold tables and visualize market conditions and data freshness.
+The three table layers separate responsibilities: **Bronze** retains ingested deliveries, **Silver** contains typed and validated observations, and **Gold** contains the facts and summaries used for reporting. This makes it possible to inspect source deliveries without mixing them with dashboard calculations.
 
-- GitHub and GitHub Actions
-  - Version-control Python, SQL, infrastructure, ADF definitions, and Databricks Bundles.
-  - Automate linting, tests, validation, and approved deployments.
+## Engineering decisions
 
-## 3. Data Sources: IESO Public Reports
+**Batch execution with a streaming interface.** Event Hubs and Spark Structured Streaming demonstrate event ingestion, but the consumer uses bounded processing rather than an always-running cluster. ADF starts one Databricks job for each completed collection batch.
 
-- Data provider: Independent Electricity System Operator (IESO), Ontario, Canada.
-- Official directory: https://www.ieso.ca/en/power-data/data-directory
-- Public report server: https://reports-public.ieso.ca/public/
-- Access method: Public HTTPS CSV/XML downloads. The selected public files do not require an API key.
-- Collection model: Poll stable latest-report URLs, archive new versions, and reconcile dated historical reports.
-- Important distinction: The market reporting interval is not necessarily the same as the time at which a report file is published.
-- Source schemas, actual header names, and exact deduplication keys will be validated from downloaded files during development.
+**Files remain recoverable.** Original reports are stored by content hash. A corrected report is retained as another version, while identical files reuse the existing archive. Prepared Totals data records both its CSV and XML sources.
 
-### 3.1 Real-Time Energy LMP (CSV)
+**Publication progress is saved.** Real-time observations are published in acknowledged transactions of at most 1,000 events. Batch 8.5 groups several transactions into one Function invocation, reducing repeated ADF control activities. A shared time budget and a maximum transaction count bound each invocation.
 
-- Official report: Real-time 5-min Energy LMP Report.
-- Format: CSV.
-- Reporting interval: Five minutes, after successful real-time market calculations.
-- Report coverage: Generator and load pricing locations in the IESO-administered market.
-- What the data represents:
-  - Locational Marginal Price (LMP), expressed in CAD per MWh.
-  - Delivery date, hour, and five-minute reporting interval.
-  - Generator or load pricing-location identifier.
-  - Price components associated with energy, transmission losses, and congestion.
+**Recovery does not assume exactly-once delivery.** An interruption after delivery but before its progress write can cause the same observations to be delivered again. Deterministic identifiers and downstream deduplication handle those repeated deliveries. Leases and conditional updates protect publication progress from overlapping invocations.
 
-### 3.2 Real-Time Totals / Ontario Demand (CSV or XML) - MVP
+**Corrections are revisited.** Automatic planning selects up to two new completed dates after its progress cursor and also revisits the preceding date. For two new dates, that means 150 report tasks across three dates: 100 for new data and 50 for the revision date. The cursor advances only after successful processing and batch completion. It is a planning watermark, not proof that every historical date is complete.
 
-- Official report: Real-time Totals Report (Ontario and Market Demand).
-- Latest CSV file: `PUB_RealtimeTotals.csv`
-- Source formats: collect both the original CSV and its matching XML report. The XML supplies the explicit Ontario Demand quantity absent from the inspected CSV.
-- Downstream input: a prepared UTF-8 CSV containing the CSV measurements, a DELIVERY DATE column, and ONTARIO DEMAND from XML.
-- Reporting interval: Five minutes.
-- What the data represents:
-  - Ontario Demand forecast used by the real-time calculation engine for the upcoming five-minute interval.
-  - Total energy scheduled in the IESO-administered market.
-  - System losses, load, and scheduled operating-reserve quantities where provided by the report.
-  - Delivery date, hour, interval, and associated system-level measurements.
+## Data quality and recovery
 
-#### Real-Time Totals collection and prepared CSV
+The code checks source-specific headers, dates, numeric values, duplicate keys, and report metadata. Real-Time Totals requires matching CSV/XML keys and agreement between shared measurements. Rejected files are retained for investigation instead of silently entering the reporting tables.
 
-- Keep using Function `collect_ieso`, existing private container `raw`, and table `iesoingestion` selected by `IESO_TABLE`. Source identifier: `rt_totals`.
-- A request with `source=rt_totals` and `report_file=PUB_RealtimeTotals.csv` fetches that CSV plus `PUB_RealtimeTotals.xml`. Dated CSV filenames fetch the XML with the same basename. URLs and filesystem paths are not accepted as report filenames.
-- Join on delivery date, delivery hour, and five-minute interval. Both files must have exactly one record per key and identical key sets. All seven shared numeric quantities and the flag must agree. Creation timestamps are retained but need not be identical, because IESO generates the files separately.
-- Preserve each original file by its byte hash under `raw/ieso/rt_totals/original/csv/` or `raw/ieso/rt_totals/original/xml/`.
-- Write validated downstream CSVs under `raw/ieso/rt_totals/prepared/sha256=<output-hash>/PUB_RealtimeTotals_with_OntarioDemand.csv`. Original and prepared data are separated by prefixes inside the existing container. The prepared file has one header row, ISO delivery dates, and decimal values without changing their numeric meaning.
-- The CSV retains its original measurement columns and flag, adds DELIVERY DATE from the report metadata, and adds ONTARIO DEMAND from XML. All quantities are in MW. Total Load is not substituted for Ontario Demand. LMP remains a separate dataset at pricing-location grain.
-- Report rows use table PartitionKey `rt_totals_v1`; RowKey is a report-pair ID derived from both source byte hashes and the transformation version. A corrected XML demand value is processed even if the CSV bytes did not change. Prepared CSVs are themselves addressed by byte hash, so identical prepared bytes are reused.
-- Attempt rows use `attempt_rt_totals_YYYYMMDD` with a unique RunId. Rows retain both source hashes/paths, prepared CSV hash/path, validation, outcome, and ADF run correlation. Existing LMP rows and paths are retained.
-- Source files remain archived if validation fails. Rejected or mismatched pairs have no prepared output. An accepted source pair is required before downstream use. Mismatches return a deferred result so independently updated latest files cannot be silently mixed.
-- Replay an archived pair with `source=rt_totals`, `csv_sha256`, and `xml_sha256`. This rebuilds the prepared CSV from immutable originals without downloading IESO again. It repairs interruption after original upload or prepared upload. If only one original was archived, recollect the dated source pair when still available.
-- The client supports `collect --source rt_totals`, `reconcile --source rt_totals`, and `verify-files` for checking downloaded original CSV/XML against prepared CSV. Reconciliation checks that every listed CSV has an XML counterpart and processes one hour without silently truncating its inventory.
-- Increment the transformation version when changing the output or matching rules. Event publication, scheduling, Databricks, and CI/CD remain later work. ADF runs independent LMP and Totals activities with acceptance gates in `pl_ieso_datacollect`.
-- Source definitions: https://reports-public.ieso.ca/docrefs/helpfile/RealtimeTotals_h1.pdf . Ontario Demand represents the operational forecast used by the real-time engine for the upcoming interval: https://ieso.ca/Sector-Participants/Market-Operations/Markets-and-Related-Programs/Demand-Forecasts .
+Databricks reconciles expected observations with processed records and checks time coverage. Source revisions are handled separately from repeated deliveries. Failed batches keep their report inventory and stage progress so recovery can reuse successful work.
 
-### 3.3 Day-Ahead Hourly Energy LMP (CSV) - Full Version
+A successful job alone is not a complete data-quality claim. Daily checks distinguish:
 
-- Official report: Day-ahead Hourly Energy LMP Report.
-- Latest file: `PUB_DAHourlyEnergyLMP.csv`
-- Format: CSV.
-- Reporting interval: One hour for the delivery day.
-- Publication: Day-ahead market results; generally a daily report rather than a new report every five minutes.
-- What the data represents:
-  - Day-ahead energy LMP for generator and load pricing locations.
-  - Hourly delivery periods and the relevant pricing locations.
-  - Energy price components, including losses and congestion.
+- The expected time grid: 288 five-minute slots or 24 hourly slots.
+- Coverage for the selected pricing location and the facilities actually reported.
+- Null measurements, duplicate keys, and unmatched comparison periods.
+- Missing dates versus genuine zero values.
 
-### 3.4 Generator Output and Capability (XML) - Full Version
+An entity that is entirely absent cannot be discovered merely by counting entities that appeared. Portfolio results therefore state the selected location, dates, and reported generation scope. Any supplementary data collected locally is identified separately from Azure-processed data.
 
-- Official report: Generator Output and Capability Report.
-- Latest file: `PUB_GenOutputCapability.xml`
-- Format: XML for the current operational report, not CSV.
-- Reporting interval: Hourly output and capability measurements.
-- Coverage: Generating facilities participating in the IESO-administered market with maximum output capability of at least 20 MW.
-- What the data represents:
-  - Generating facility identifier or name.
-  - Fuel category, such as nuclear, hydro, gas, wind, and solar.
-  - Hourly output in MW.
-  - Available capability where applicable.
-  - Forecast generation for variable sources such as wind and solar instead of capability where specified.
+## Measured performance and cost
 
-#### Milestone 6 dated hourly batch
+The following records compare two successful one-day development runs with 50 report tasks, before and after Batch 8.5:
 
-- Use delivery-date-specific files. Keep the original day-ahead CSV and generator XML in a content-addressed ADLS archive. Prepare normalized CSV for both sources, preserving unavailable generator output as null and keeping capability, renewable forecast, and available capacity separate.
-- `pl_ieso_hourly_batch` collects both feeds before starting `ieso_m6_hourly`. The job reads the prepared ADLS files directly. The existing real-time feeds continue through Event Hubs.
-- Keep accepted revisions in Bronze. Silver and Gold use the latest report snapshot by IESO creation timestamp for each date. Replaying the same bytes does not duplicate Bronze records or replace a newer snapshot.
-- Publish the hourly spreads only when a location-hour has a day-ahead price and all 12 real-time intervals. Publish the hourly Ontario Demand average only when all 12 demand intervals are present. Reported generator output covers the facilities included in the source report.
-- Keep the new pipeline manual while measuring coverage and cost. See section 5 for the cadence proposal.
+| Measure | Before | After | Observed change |
+| --- | --- | --- | --- |
+| Total pipeline runtime | 1 h 40 min 06 s | 56 min 06 s | 44.0% lower |
+| Collection and publication time | 87 min 15 s | 43 min 15 s | 50.4% lower |
+| Total Azure expenditure on the collection day | CA$7.59, Nov 23 | CA$4.52, Dec 1 | 40.4% lower |
 
-### 3.5 Historical Generator Output and Capability (CSV) (Backup)
+These are observed development results, not a guaranteed benchmark for a fresh dataset, a different date range, or a larger batch. Source revisions, previously published reports, retries, and service startup can change the workload. Daily expenditure includes background infrastructure and any other activity that day; it is not an isolated per-run invoice.
 
-- Official report: Monthly Generator Output and Capability Data.
-- Latest CSV file: `PUB_GenOutputCapabilityMonth.csv`
-- Format: CSV.
-- Historical coverage: Monthly report files from May 2019 onward, as listed by IESO.
-- What the data represents:
-  - Historical hourly generator measurements organized within monthly reporting files.
-  - Generation output and related capability/forecast measurements, as defined by the report.
+The observed standing cost is approximately **CA$2.75/day**, mainly networking and Event Hubs capacity. Subtracting that reference background cost gives estimated additional expenditure of CA$4.84 versus CA$1.77; those differences are estimates. Stopping ADF schedules does not stop NAT Gateway or provisioned Event Hubs capacity from billing.
 
-### 3.6 Historical Ontario and Market Demand (CSV) (Backup)
-- Official report: Historical hourly Ontario and Market Demand.
-- Format: CSV.
-- Historical coverage: IESO lists annual hourly demand files from 2002 onward.
-- What the data represents:
-  - Hourly Ontario Demand and Market Demand observations over historical periods.
+The project targets a finite portfolio dataset rather than indefinite daily collection. SQL warehouses are used for bounded export/verification sessions and stopped afterward. Runtime improvements do not establish that the standing infrastructure cost has fallen.
 
-### 3.7 Source and Time Conventions
+## Repository guide
 
-- IESO market reports may use delivery-hour conventions such as hour ending 1 through 24.
-- The pipeline will preserve source fields and convert report-defined times to UTC using verified market-time rules.
-- Report dates, delivery dates, created timestamps, and retrieval timestamps may represent different moments.
-- File content may be cumulative or revised; files are not automatically equivalent to individual immutable events.
-- Ontario's renewed wholesale market began on May 1, 2025. Historical legacy HOEP prices are not directly equivalent to the renewed-market LMP series.
-- Source attribution and permitted reuse will follow the IESO Terms of Use.
+| Path | Contents |
+| --- | --- |
+| [functions/ieso_ingest](functions/ieso_ingest/) | Collection, source validation, publication, and durable batch control |
+| [adf](adf/) | Pipeline definitions, linked services, and the stopped schedule proposal |
+| [databricks/milestone4](databricks/milestone4/) | Real-time Bronze/Silver processing and archive recovery |
+| [databricks/milestone5](databricks/milestone5/) | Real-time Gold facts and summaries |
+| [databricks/milestone6](databricks/milestone6/) | Day-ahead and generator processing |
+| [databricks/milestone7](databricks/milestone7/) | The consolidated batch job and processing reconciliation |
+| [powerbi/milestone8](powerbi/milestone8/) | Power BI project, reporting SQL, export tools, and report checks |
+| [tools](tools/) | Local/operator commands, dependency packaging, and deployment audits |
+| [schemas](schemas/) | Event contracts |
+| [tests](tests/) | Offline tests and optional Spark/Delta integration checks |
 
-## 4. Data Processing and Modelling Plan
+Folder milestone numbers reflect development order; the folders together form the current pipeline. This repository does not currently contain a GitHub Actions deployment workflow or a complete infrastructure deployment template.
 
-### Bronze Layer
+## Reproducing the workflow
 
-- Ingest Kafka-compatible Event Hubs messages through Databricks Spark Structured Streaming.
-- Preserve raw event payloads and message metadata, including topic, partition, offset, and ingestion timestamp.
-- Write append-only Delta tables for raw prices, demand, day-ahead prices, and generation events.
-- Use persistent checkpoints to resume processing after interruptions.
-- Retain original CSV/XML files separately in the ADLS Gen2 raw archive.
+The cloud path requires an Azure subscription with sufficient credit, ADLS Gen2, an Azure Function App, ADF, Kafka-compatible Event Hubs, and a Unity Catalog-enabled Databricks workspace. Existing service identities, permissions, storage locations, and job parameters must match the deployment. This is not a one-click installer.
 
-### Silver Layer
+Local development uses Python 3.12, Git, and the modern Databricks CLI. Install the pinned Python dependencies and run the offline checks from the repository root:
 
-- Parse raw JSON events and apply explicit schemas.
-- Standardize date, time, identifiers, numeric types, and units.
-- Validate required fields and quarantine malformed observations.
-- Use source-version-aware keys to handle duplicates and corrected reports.
-- Maintain validated current-state measurements without discarding source revision history.
-- Check interval completeness and source-to-target record counts.
-
-### Gold Layer
-
-- Build analytical tables using PySpark and Spark SQL.
-- Proposed dimensions:
-  - `dim_time`: Common time and reporting-period attributes.
-  - `dim_pricing_location`: Validated electricity pricing locations.
-  - `dim_generator`: Generator reference information where available.
-  - `dim_fuel_type`: Generation technology categories.
-- Proposed facts:
-  - `fact_rt_lmp_5m`: Five-minute electricity prices by location.
-  - `fact_ontario_demand_5m`: System-level demand observations.
-  - `fact_da_lmp_hourly`: Day-ahead hourly electricity prices by location.
-  - `fact_generator_hourly`: Hourly generating-facility observations.
-- Proposed business marts:
-  - `mart_market_overview`: Current market and demand summary.
-  - `mart_price_volatility`: Price variation by time and pricing location.
-  - `mart_hourly_price_spread`: Day-ahead versus hourly real-time price differences.
-  - `mart_pipeline_freshness`: Source and processing freshness indicators.
-- Validate table and referential integrity through SQL tests.
-
-## 5. Orchestration and Scheduling
-
-- Azure Data Factory is the primary scheduler and cross-service orchestrator.
-- ADF triggers Azure Functions to collect source reports.
-- ADF invokes Databricks Jobs to run the Bronze, Silver, and Gold processing workflow.
-- Databricks Jobs manage Spark task dependencies but do not maintain a second, competing production schedule.
-- Planned ADF pipelines:
-  - `pl_ieso_datacollect`: Existing collection pipeline; scheduling remains planned.
-  - `pl_databricks_processing`: Incremental Event Hubs-to-Gold processing.
-  - `pl_ieso_reconciliation`: Scheduled checks for missed or revised source reports.
-- **Preferred option for evaluation: one batch every two days for real-time LMP and Ontario Demand.** In one ADF batch, collect and archive the dated hourly IESO reports since the last successful collection, check for gaps, and preserve the five-minute observations. Publish to Event Hubs and start Databricks processing in the same batch, within the current 24-hour retention window. When Power BI is added, refresh it after Gold succeeds.
-- Keep Milestone 5 Gold runs manual. Decide the final interval in Milestone 7 after researching source availability and dashboard freshness needs, and measuring the coverage, runtime, and Azure cost of a representative two-day batch.
-- Tentative timings for later scheduling research:
-  - Evaluate collecting completed dated generator reports and the matching day-ahead delivery-date report in the same batch. Measure publication lag and check for source revisions before setting a schedule.
-- Use cost-conscious incremental Spark processing where practical instead of running Databricks compute continuously.
-
-### Milestone 7 batch operation
-
-- `pl_ieso_m7_batch` plans the window. `pl_ieso_m7_execute` coordinates report collection and the single Databricks job. `pl_ieso_m7_report` collects and publishes each report with persistent progress. Use the parent pipeline as the entry point.
-- Preview mode is the default. It returns the planned dates and report count without collecting sources or starting Spark.
-- A manual acceptance run can select one delivery hour and both daily hourly-report files. It keeps the daily cursor untouched.
-- A full manual run accepts one or two completed market dates. Automatic mode accepts at most two new dates and rechecks the previous date for revisions. A two-date manual run plans 100 reports; a three-date run including the revision lookback plans 150. Real-time Totals collection archives both CSV and XML per report.
-- An automatic run needs a daily cursor initialized by a successful full-date batch. The daily cursor and batch success record are committed together in the existing `iesoingestion` table. An interrupted batch retains its accepted report inventory. The same window and refresh token resume it; use a fresh token to deliberately recollect a completed window.
-- Real-time reports are published before Databricks starts. Each batch has its own durable Kafka query checkpoints and staging Delta data under the existing checkpoint volume. Successful Spark runs remove their staging copies after merging them into Bronze; checkpoint and stage-progress records remain available. Kafka data-loss detection remains enabled. If offsets have expired or a published report lacks deliveries, reconcile against the content-addressed archive and record the recovery.
-- Silver and Gold processing reuse the earlier milestone modules. Completed Spark stages are recorded in `ieso_dev.ops.m7_steps`; final run evidence is in `ieso_dev.ops.m7_runs`. A failed required activity propagates failure through ADF.
-- The proposed trigger `tr_ieso_m7_two_day_proposal` is stopped. Its start time and job ID are deployment placeholders to review after measuring a representative window. An acceptance hour does not establish two-day cost, source availability across two days, or unattended scheduling behavior.
-- Automatic progress covers new dates plus one previous date. Older revisions can be checked through an explicit manual window. A backlog greater than two new dates needs additional bounded catch-up batches.
-- Review ADF Monitor, the `m7_control` partition in `iesoingestion`, Application Insights, and the Databricks run output for the correlated batch and run IDs. Scheduled activation follows the measured cost and cadence decision.
-
-## 6. Data Quality, Monitoring, and Recovery
-
-- Record HTTP request status, retrieval time, source modification metadata, and report content hashes.
-- Preserve each unique or revised raw source report in ADLS Gen2.
-- Maintain persistent ingestion records for collection, archival, and future event-publishing status.
-- Apply retries and backoff to transient errors without creating duplicate analytical results.
-- Reconcile dated IESO reports to identify missed updates or source corrections.
-- Store stable event IDs and business keys for replay-safe processing.
-- Monitor source freshness, Kafka delivery acknowledgements, consumer lag, invalid rows, and Databricks job failures.
-- Test system restart, duplicate delivery, corrected reports, and interrupted Spark processing.
-- Measure collection and end-to-end processing latency using actual logs rather than assumed five-minute availability.
-
-## 7. Business Intelligence Dashboard
-
-- Platform: Power BI connected to curated Databricks SQL tables.
-- Planned report pages:
-  - Market Overview: Recent prices, Ontario demand, latest reporting period, and key changes.
-  - Real Time vs Day Ahead: Hourly price differences and market comparisons.
-  - Demand and Generation: Provincial load patterns and generating-facility output.
-  - Pipeline Health: Report freshness, ingestion lag, validation failures, and workflow status.
-- Validate dashboard values against SQL queries.
-- Evaluate Import and DirectQuery based on cost, refresh requirements, and available Power BI licensing.
-- Include explicit last-updated timestamps and data-source attribution.
-
-## 8. Development and Version Control
-
-- Primary development environment: Azure and Azure Databricks.
-- Azure Data Factory pipelines: GitHub integration for version controlled definitions.
-- Databricks development: Git folders connected to the repository.
-- Azure Functions: Python source code deployed from GitHub.
-- GitHub Actions: Unit tests, linting, validation, and approved deployments.
-- Cloud resource provisioning: Document initially; add Bicep or Terraform for reproducibility.
-- Security: Do not commit keys, connection strings, source credentials, or private configuration.
-
-### Planned Repository Structure
-
-```text
-ontario-electricity-lakehouse/
-  README.md
-  configs/
-  src/
-    ingestion/
-    parsers/
-    streaming/
-  functions/
-    ieso_ingest/
-  adf/
-  databricks/
-    bronze/
-    silver/
-    gold/
-    monitoring/
-  sql/
-    dimensions/
-    facts/
-    marts/
-  resources/
-  infra/
-  tests/
-  powerbi/
-  docs/
-  .github/
-    workflows/
-  databricks.yml
+```powershell
+python -m venv .venv-m4
+& .\.venv-m4\Scripts\python.exe -m pip install -r functions/ieso_ingest/requirements.txt
+& .\.venv-m4\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-## 9. Project Milestones
+The optional Spark/Delta integration tests require their stated local dependencies and can be skipped by the default offline suite. Passing the offline suite does not establish that cloud permissions, source availability, or deployed code are correct.
 
-### !1. Cloud Foundation and First Data Ingestion
+For a cloud reproduction, configure the service identities and storage access first, then deploy the Function code, the [Databricks batch job](databricks/milestone7/databricks.yml), and the ADF definitions with linked services pointing to those resources. Check the dated IESO files before submitting a completed delivery-date window. Verify the resulting Gold tables before exporting data with [the reporting tools](powerbi/milestone8/m8.py) and opening the Power BI project. The job configuration, source schemas, reporting queries, and offline tests are versioned; credentials and the local CSV exports are not included. A fresh clone therefore needs verified exports before it can reproduce the populated dashboard.
 
-- Create and configure the GitHub repository.
-- Confirm Azure subscription capabilities, permissions, region, and spending limits.
-- Create a dedicated resource group and ADLS Gen2 storage account.
-- Deploy the initial IESO Python collector as an Azure Function.
-- Create ADF with GitHub integration and invoke the collector from a manual pipeline run.
-- Verify that an actual IESO report is archived in Azure Storage.
-- Confirm that rerunning the collector does not create an unnecessary duplicate archive.
+For the bounded automatic demonstration, [tools/ieso_m86.py](tools/ieso_m86.py) provides separate commands to inspect state, record an explicit planning anchor, preview the existing planner locally, validate public source files, submit one existing ADF pipeline run, and inspect completion. Only its `anchor` and `run` commands write Azure state, and both require `--execute`. A recorded planning anchor is a collection-window boundary, not a claim that the anchor date was previously collected. The previous cursor is retained in the same table's audit record.
 
-### !2. Reliable Source Ingestion
+Run `python tools/ieso_m86.py --help` for its commands. Use the project-specific operating instructions to select dates and configure authentication. The helper uses an already authenticated Azure CLI session for cloud operations; it never attempts interactive Azure login. Public-source checks run locally and do not ingest data into Azure. The scheduled trigger remains stopped.
 
-- Define source-specific schemas and ingestion contracts.
-- Implement source version detection, hashes, and persistent ingestion records.
-- Add retry handling, validation, source reconciliation, and historical backfill.
-- Test missing, duplicate, and corrected IESO reports.
+Other entry points are [tools/ieso_client.py](tools/ieso_client.py) for collection/reconciliation, [tools/ieso_kafka.py](tools/ieso_kafka.py) for publication/readback, and [tools/ieso_m8.py](tools/ieso_m8.py) for reporting exports. Credentials, local settings, downloaded evidence, and dependency archives belong outside public commits.
 
-### !3. Kafka-Compatible Streaming
+## References
 
-- Provision Azure Event Hubs Standard and Kafka endpoints.
-- Configure the Python producer to publish normalized source observations.
-- Create topic/event-hub naming, message keys, and schemas.
-- Test Kafka-compatible delivery acknowledgements, duplicates, and replay.
-
-### !4. Databricks Bronze and Silver
-
-- Create Azure Databricks with Unity Catalog and GitHub integration.
-- Connect Structured Streaming to Event Hubs using the Kafka source.
-- Implement Bronze ingestion, Delta checkpoints, and Silver validation.
-- Test incremental processing, duplicate handling, and corrected values.
-
-### !5. Gold SQL Modelling
-
-- Finalize dimension and fact table grains and join keys.
-- Create business-ready Delta tables using SQL and PySpark.
-- Develop market-overview and volatility analytical marts.
-- Validate analytical outputs against source reports.
-
-### !6. Additional IESO Sources
-
-- Add day-ahead pricing and generator output/capability feeds.
-- Integrate historical backfill data where needed.
-- Create hourly price-spread and generation analytical views.
-
-### !7. Full Orchestration and Operations
-
-- Configure ADF schedules, dependencies, retries, and Databricks Job activity.
-- Implement monitoring, reconciliation, and recovery workflows.
-- Test multiple unattended cycles and failure scenarios.
-- Measure performance, data freshness, and cost.
-
-### !8. Power BI Dashboard
-
-- Connect Power BI to Gold analytical tables.
-- Build market, pricing, generation, and platform-health report pages.
-- Validate calculated KPIs and reporting freshness.
-- Prepare dashboard screenshots and demonstration material.
-
-### !9. CI/CD and Portfolio Release
-
-- Implement GitHub Actions checks and deployment workflows.
-- Version-control Databricks Bundles, ADF definitions, and cloud resource configurations.
-- Document architecture, lineage, data quality, setup, costs, and recovery.
-- Publish actual benchmark results and project limitations.
-- Prepare a reproducible demonstration of the complete pipeline.
-
-## !10. Expected Deliverables
-
-- Cloud-hosted ingestion of real, regularly updated Ontario electricity market reports.
-- Kafka-compatible data streaming from Python into Azure Event Hubs.
-- Managed Azure Data Factory orchestration and Databricks Job execution.
-- Delta Lake Bronze, Silver, and Gold datasets with validated relational SQL models.
-- Reliable handling of duplicates, revisions, and interrupted processing.
-- Interactive Power BI market intelligence dashboard.
-- Version-controlled infrastructure and pipeline code with automated tests.
-- Documentation with architecture diagrams, sample schemas, execution evidence, benchmarks, and cost controls.
-
-## 11. References and Data Attribution
-
-- [IESO Data Directory](https://www.ieso.ca/en/power-data/data-directory)
-- [IESO Public Reports Repository](https://reports-public.ieso.ca/public/)
-- [IESO Terms of Use](https://www.ieso.ca/terms-of-use)
-- [Azure Event Hubs for Kafka examples](https://github.com/Azure/azure-event-hubs-for-kafka)
-- [Azure Data Factory Azure Function activity](https://learn.microsoft.com/en-us/azure/data-factory/control-flow-azure-function-activity)
-- [Azure Data Factory Databricks Job activity](https://learn.microsoft.com/en-us/azure/data-factory/transform-data-databricks-job)
-- [Azure Databricks Kafka streaming source](https://learn.microsoft.com/en-us/azure/databricks/structured-streaming/streaming-event-hubs)
+- [IESO Data Directory](https://www.ieso.ca/en/Power-Data/Data-Directory), [public reports](https://reports-public.ieso.ca/public/), and [Terms of Use](https://www.ieso.ca/terms-of-use)
+- [Real-Time Totals definition](https://reports-public.ieso.ca/docrefs/helpfile/RealtimeTotals_h1.pdf)
+- [Generator Output and Capability definition](https://reports.ieso.ca/docrefs/helpfile/GenOutputCapability_h4.pdf)
+- [Azure Data Factory](https://learn.microsoft.com/en-us/azure/data-factory/introduction)
+- [Event Hubs for Apache Kafka](https://learn.microsoft.com/en-us/azure/event-hubs/azure-event-hubs-apache-kafka-overview)
+- [Azure Databricks](https://learn.microsoft.com/en-us/azure/databricks/introduction/)
+- [Power BI Import and DirectQuery](https://learn.microsoft.com/en-us/power-bi/connect-data/desktop-use-directquery)
+- [Reference project: Azure cloud data pipeline and EDA](https://github.com/Smars-Bin-Hu/azure-cloud-datapipeline-EDA), used as inspiration for presenting architecture, code, and analytical outputs
