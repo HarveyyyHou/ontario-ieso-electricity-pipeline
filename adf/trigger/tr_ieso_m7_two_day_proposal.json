@@ -34,7 +34,7 @@
 			"recurrence": {
 				"frequency": "Day",
 				"interval": 2,
-				"startTime": "2026-12-05T22:00:00Z",
+				"startTime": "2026-12-06T00:00:00Z",
 				"timeZone": "UTC"
 			}
 		}
