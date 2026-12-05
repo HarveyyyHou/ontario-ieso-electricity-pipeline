@@ -5,7 +5,7 @@
 			"proposal",
 			"review-cost-and-start-time-before-activation"
 		],
-		"runtimeState": "Stopped",
+		"runtimeState": "Started",
 		"pipelines": [
 			{
 				"pipelineReference": {
